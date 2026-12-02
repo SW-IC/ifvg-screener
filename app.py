@@ -18,15 +18,18 @@ import streamlit as st
 
 import ifvg as _ifvg
 import prices as _prices
+import rsi5m as _rsi5m
 
 # Reload from disk: a redeploy can re-run this file while the interpreter still
 # holds the previous module, which would hide newly added helpers.
 importlib.reload(_ifvg)
 importlib.reload(_prices)
+importlib.reload(_rsi5m)
 from earnings import ensure_surprise, load_surprise_cache, print_row
 from ifvg import scan_ifvg, universe_as_of
 from liquidity import attach_liquidity
 from prices import download_daily, download_live_bar, merge_live_bars
+from rsi5m import download_5m, last_rsi, last_bar
 from universe import load_universe
 
 st.set_page_config(page_title="iFVG screener", layout="wide")
@@ -92,6 +95,165 @@ def _frames_for(tickers: tuple[str, ...], period: str, tag: str, live_on: bool, 
     if not live:
         return frames, None, None
     return merge_live_bars(frames, live), bucket, _now_et()
+
+
+@st.cache_data(show_spinner="Downloading 5m bars…", ttl=60 * 5, max_entries=8)
+def _bars_5m(tickers: tuple[str, ...], period: str = "5d"):
+    return download_5m(list(tickers), period=period)
+
+
+RSI_UNI_KEY = {
+    "S&P 500 ∪ Nasdaq-100": "union",
+    "S&P 500": "sp500",
+    "Nasdaq-100": "ndx100",
+}
+
+
+def _run_rsi_scan(uni: dict, key: str) -> tuple[pd.DataFrame, dict]:
+    """RSI(14) on the latest 5m close for every priced name, plus liquidity.
+
+    Returns the full per-ticker table (RSI computed, liquidity attached) so the
+    threshold and liquidity sliders re-filter live without re-downloading.
+    """
+    t0 = time.time()
+    tickers = list(uni[key])
+    bars5m = _bars_5m(tuple(tickers))
+    daily = _prices(tuple(tickers), "2y", key)
+    rows = []
+    for t in tickers:
+        df5 = bars5m.get(t)
+        rsi = last_rsi(df5)
+        if rsi is None:
+            continue
+        ts, px = last_bar(df5)
+        rows.append(
+            {
+                "ticker": t,
+                "rsi": round(rsi, 1),
+                "close": round(px, 2) if px is not None else None,
+                "bar_time": ts,
+                "sp500": t in uni["sp500"],
+                "ndx100": t in uni["ndx100"],
+            }
+        )
+    if not rows:
+        return pd.DataFrame(), {
+            "n_uni": len(tickers),
+            "n_5m": len(bars5m),
+            "elapsed": time.time() - t0,
+        }
+    hits = pd.DataFrame(rows)
+    hits = attach_liquidity(hits, daily, as_of=None, fetch_mktcap=True)
+    return hits, {
+        "n_uni": len(tickers),
+        "n_5m": len(bars5m),
+        "n_rsi": len(rows),
+        "elapsed": time.time() - t0,
+    }
+
+
+def _render_rsi_tab() -> None:
+    st.subheader("5m RSI(14) oversold scanner")
+    st.caption(
+        "Wilder RSI(14) on the latest 5-minute close, for every name in the universe "
+        "with 5m data. Liquidity filters match the iFVG tab (market cap + 20d dollar ADV). "
+        "Data comes from Yahoo — 5m bars re-fetch at most every 5 minutes."
+    )
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        rsi_uni = st.selectbox(
+            "Universe",
+            ["S&P 500 ∪ Nasdaq-100", "S&P 500", "Nasdaq-100"],
+            index=0,
+            key="rsi_uni",
+        )
+    with c2:
+        rsi_thr = st.number_input(
+            "RSI(14) below",
+            min_value=1.0,
+            max_value=70.0,
+            value=20.0,
+            step=1.0,
+            key="rsi_thr",
+            help="Keep names whose 5m RSI(14) is strictly below this. Default 20.",
+        )
+    with c3:
+        rsi_mktcap = st.number_input(
+            "Min market cap ($B)",
+            min_value=0.0,
+            max_value=500.0,
+            value=10.0,
+            step=1.0,
+            key="rsi_mktcap",
+            help="Yahoo market cap. 0 = off.",
+        )
+    with c4:
+        rsi_adv = st.number_input(
+            "Min 20d dollar ADV ($M)",
+            min_value=0.0,
+            value=50.0,
+            step=5.0,
+            key="rsi_adv",
+            help="Average of Close × Volume over the last 20 daily sessions. 0 = off.",
+        )
+    run_rsi = st.button("Scan RSI", type="primary", key="run_rsi")
+
+    if run_rsi:
+        uni = _universe()
+        hits, meta = _run_rsi_scan(uni, RSI_UNI_KEY[rsi_uni])
+        st.session_state["rsi_hits"] = hits
+        st.session_state["rsi_meta"] = meta
+
+    hits = st.session_state.get("rsi_hits")
+    meta = st.session_state.get("rsi_meta")
+    if hits is None:
+        st.info("Hit **Scan RSI** to pull 5-minute bars for the universe and rank names by RSI(14).")
+        return
+    if hits.empty:
+        st.warning("No names in the universe had usable 5m bars. Try again in a moment.")
+        return
+
+    view = hits.copy()
+    view = view[view["rsi"] < float(rsi_thr)]
+    if float(rsi_mktcap) > 0:
+        view = view[view["mktcap_bn"].notna() & (view["mktcap_bn"] >= float(rsi_mktcap))]
+    if float(rsi_adv) > 0:
+        view = view[view["adv_m"].notna() & (view["adv_m"] >= float(rsi_adv))]
+    view = view.sort_values("rsi", ascending=True)
+
+    st.caption(
+        f"Universe {meta['n_uni']} · 5m bars {meta['n_5m']} · RSI computed {meta.get('n_rsi', 0)} · "
+        f"scan {meta['elapsed']:.1f}s · below RSI {float(rsi_thr):g} + liquidity: **{len(view)} names**"
+    )
+    if view.empty:
+        st.warning(
+            f"No names with 5m RSI(14) below {float(rsi_thr):g} pass the liquidity filters. "
+            "Raise the RSI threshold or lower min market cap / ADV."
+        )
+        return
+
+    show = view.copy()
+    show["sp500"] = show["sp500"].map({True: "Y", False: ""})
+    show["ndx100"] = show["ndx100"].map({True: "Y", False: ""})
+    show = show.drop(columns=[c for c in ("market_cap", "adv_dollar") if c in show.columns])
+    st.dataframe(
+        show,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "rsi": st.column_config.NumberColumn("RSI(14)", format="%.1f"),
+            "close": st.column_config.NumberColumn("Last 5m close", format="%.2f"),
+            "bar_time": st.column_config.TextColumn("Last 5m bar (ET)"),
+            "mktcap_bn": st.column_config.NumberColumn("Mkt cap ($B)", format="%.1f"),
+            "adv_m": st.column_config.NumberColumn("ADV ($M)", format="%.1f"),
+        },
+    )
+    st.download_button(
+        "CSV",
+        show.to_csv(index=False).encode("utf-8"),
+        file_name=f"rsi5m_below_{float(rsi_thr):g}.csv",
+        mime="text/csv",
+    )
 
 
 with st.sidebar:
@@ -239,30 +401,10 @@ with st.sidebar:
     nearest_only = st.checkbox("One row per ticker (nearest zone)", value=True)
     run = st.button("Scan", type="primary", use_container_width=True)
 
-if bear:
-    st.title("Red iFVG screener")
-    st.caption(
-        "Daily candles overlapping an active **bearish inversion FVG** "
-        "(LuxAlgo IFVG: inverted bullish FVG, still valid). "
-        "Universe = S&P 500 ∪ Nasdaq-100. "
-        + (
-            "Today's candle is used as it stands, even before the session closes."
-            if live_on
-            else "Last completed bars from the daily download."
-        )
-    )
-else:
-    st.title("Green iFVG screener")
-    st.caption(
-        "Daily candles overlapping an active **bullish inversion FVG** "
-        "(LuxAlgo IFVG: inverted bearish FVG, still valid). "
-        "Universe = S&P 500 ∪ Nasdaq-100. "
-        + (
-            "Today's candle is used as it stands, even before the session closes."
-            if live_on
-            else "Last completed bars from the daily download."
-        )
-    )
+tab_ifvg, tab_rsi = st.tabs(["iFVG screener", "5m RSI(14) oversold"])
+
+with tab_rsi:
+    _render_rsi_tab()
 
 UNI_KEY = {
     "S&P 500 ∪ Nasdaq-100": "union",
@@ -961,268 +1103,295 @@ if hits is not None and not hits.empty and "adv_m" not in hits.columns:
     hits = attach_liquidity(hits, frames, as_of=as_of, fetch_mktcap=True)
     st.session_state["hits"] = hits
 
-if hits is None:
-    st.info("Set the ATR filter if you want, then hit **Scan**.")
-    st.stop()
 
-if hits.empty:
-    as_of_txt = (meta or {}).get("as_of") or (hits["date"].iloc[0] if hits is not None and not hits.empty else "as-of bar")
-    lb = int((meta or {}).get("lookback", 0))
-    zone_name = "red iFVG" if bear else "green iFVG"
-    st.warning(
-        f"No names overlapping an active {zone_name} on {as_of_txt}"
-        f" (lookback {lb})."
-        + (
-            " Live price is on, so this is where the last bar stands right now."
-            if (meta or {}).get("live")
-            else ""
-        )
-    )
-    st.stop()
-
-view, filter_steps = _apply_filters(
-    hits,
-    bear=bear,
-    only_signal=only_signal,
-    only_sweep=only_sweep,
-    max_gap=max_gap,
-    min_opp=min_opp,
-    max_rsi_dist=max_rsi_dist,
-    require_eps=require_eps,
-    min_mktcap_bn=min_mktcap_bn,
-    min_adv_m=min_adv_m,
-    nearest_only=nearest_only,
-    show_lux=show_lux,
-)
-
-if meta:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Universe", f"{meta['n_uni']} tickers")
-    c2.metric("Priced (≥210d)", meta["n_priced"])
-    raw_n = _n_tickers(hits)
-    c3.metric("Touching red iFVG" if bear else "Touching green iFVG", raw_n)
-    if show_lux:
-        lux_n = 0 if hits.empty or "lux_signal" not in hits.columns else int(
-            hits.loc[hits["lux_signal"], "ticker"].nunique()
-        )
-        c4.metric("LuxAlgo ▼ today" if bear else "LuxAlgo ▲ today", lux_n)
-    else:
-        inside_n = (
-            0
-            if hits.empty or "inside_close" not in hits.columns
-            else int(hits.loc[hits["inside_close"], "ticker"].nunique())
-        )
-        c4.metric("Close inside zone", inside_n)
-    st.caption(
-        f"Scan time {meta['elapsed']:.1f}s  ·  After filters: {_n_tickers(view)} names"
-    )
-    uni = meta["uni"]
-    st.caption(
-        f"Constituents fetched {uni['fetched'][:10]}  ·  "
-        f"S&P {uni['n_sp500']}  ·  NDX {uni['n_ndx100']}  ·  union {uni['n_union']}  ·  "
-        f"as-of {hits['date'].iloc[0]}  ·  lookback {int(meta.get('lookback', 0))}"
-    )
-    if meta.get("live") and meta.get("live_ts"):
-        state = "session in progress" if meta.get("session_open") else "last completed session"
+with tab_ifvg:
+    if bear:
+        st.title("Red iFVG screener")
         st.caption(
-            f"🟢 Live bar **{hits['date'].iloc[0]}** ({state}) fetched {meta['live_ts']}  ·  "
-            f"re-runs every {int(meta.get('refresh_min') or 0)} min while this tab stays open"
-        )
-    elif meta.get("live"):
-        st.caption(
-            "Live price is on, but the last fetch failed — this scan used the cached daily bars."
-        )
-    if require_eps and "eps_date" in hits.columns:
-        n_src = int(hits.drop_duplicates("ticker")["eps_date"].notna().sum())
-        if n_src == 0:
-            st.warning(
-                "EPS surprise cache has no last print for these hits, so the EPS filter skips all of them. "
-                "Same as Flow B: missing estimate = skip."
+            "Daily candles overlapping an active **bearish inversion FVG** "
+            "(LuxAlgo IFVG: inverted bullish FVG, still valid). "
+            "Universe = S&P 500 ∪ Nasdaq-100. "
+            + (
+                "Today's candle is used as it stands, even before the session closes."
+                if live_on
+                else "Last completed bars from the daily download."
             )
+        )
+    else:
+        st.title("Green iFVG screener")
+        st.caption(
+            "Daily candles overlapping an active **bullish inversion FVG** "
+            "(LuxAlgo IFVG: inverted bearish FVG, still valid). "
+            "Universe = S&P 500 ∪ Nasdaq-100. "
+            + (
+                "Today's candle is used as it stands, even before the session closes."
+                if live_on
+                else "Last completed bars from the daily download."
+            )
+        )
 
-if view.empty:
-    st.warning(
-        "Hits exist, but none pass the current filters. "
-        "0% max gap = close must sit inside the zone (not off). "
-        "Uncheck EPS, lower min ADV / market cap, or raise max % gap."
+    if hits is None:
+        st.info("Set the ATR filter if you want, then hit **Scan**.")
+        st.stop()
+
+    if hits.empty:
+        as_of_txt = (meta or {}).get("as_of") or (hits["date"].iloc[0] if hits is not None and not hits.empty else "as-of bar")
+        lb = int((meta or {}).get("lookback", 0))
+        zone_name = "red iFVG" if bear else "green iFVG"
+        st.warning(
+            f"No names overlapping an active {zone_name} on {as_of_txt}"
+            f" (lookback {lb})."
+            + (
+                " Live price is on, so this is where the last bar stands right now."
+                if (meta or {}).get("live")
+                else ""
+            )
+        )
+        st.stop()
+
+    view, filter_steps = _apply_filters(
+        hits,
+        bear=bear,
+        only_signal=only_signal,
+        only_sweep=only_sweep,
+        max_gap=max_gap,
+        min_opp=min_opp,
+        max_rsi_dist=max_rsi_dist,
+        require_eps=require_eps,
+        min_mktcap_bn=min_mktcap_bn,
+        min_adv_m=min_adv_m,
+        nearest_only=nearest_only,
+        show_lux=show_lux,
     )
-    lines = []
-    prev = None
-    for label, n in filter_steps:
-        dropped = "" if prev is None else f" (−{prev - n})"
-        lines.append(f"- {label}: **{n}**{dropped}")
-        prev = n
-    st.markdown("\n".join(lines))
-    st.stop()
 
-st.subheader(f"{view['ticker'].nunique()} names  ·  {len(view)} zone hits")
-if show_lux:
-    lux_names = sorted(view.loc[view["lux_signal"], "ticker"].unique().tolist()) if "lux_signal" in view else []
-    if lux_names:
-        if bear:
-            st.success("LuxAlgo bearish signal (close back below the red iFVG) on last bar: **" + ", ".join(lux_names) + "**")
+    if meta:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Universe", f"{meta['n_uni']} tickers")
+        c2.metric("Priced (≥210d)", meta["n_priced"])
+        raw_n = _n_tickers(hits)
+        c3.metric("Touching red iFVG" if bear else "Touching green iFVG", raw_n)
+        if show_lux:
+            lux_n = 0 if hits.empty or "lux_signal" not in hits.columns else int(
+                hits.loc[hits["lux_signal"], "ticker"].nunique()
+            )
+            c4.metric("LuxAlgo ▼ today" if bear else "LuxAlgo ▲ today", lux_n)
         else:
-            st.success("LuxAlgo bullish signal (close back above the green iFVG) on last bar: **" + ", ".join(lux_names) + "**")
-if "sweep_in_zone" in view.columns:
-    sweep_names = sorted(view.loc[view["sweep_in_zone"].fillna(False), "ticker"].unique().tolist())
-    if sweep_names:
-        zone = "red iFVG" if bear else "green iFVG"
-        st.success(f"Sweep + close inside {zone} on last bar: **" + ", ".join(sweep_names) + "**")
-if bear:
-    st.caption(
-        "Red iFVG = inverted **bullish** FVG that has not been body-traded through the top. "
-        "Touch = as-of bar overlaps the zone (today's unfinished candle when Live price is on). "
-        "`green_below_%` = % from close down to the nearest green iFVG (blank = none below). "
-        "Sweep = last High > prior 5-bar swing high and Close < that swing. "
-        "Sweep filter also requires Close inside the red iFVG. "
-        "`rsi_dist_70` = RSI(14) − 70 (positive = above 70). "
-        "`eps_surprise` = last reported Yahoo EPS vs consensus (bear rule: < 0 to pass). "
-        "`mktcap_bn` = Yahoo market cap ($B). "
-        "`adv_m` = 20-session average Close×Volume ($M). Missing liquidity fields fail the filter when it is on. "
-        "Midline is not a filter."
-    )
-else:
-    st.caption(
-        "Green iFVG = inverted **bearish** FVG that has not been body-traded through the bottom. "
-        "Touch = as-of bar overlaps the zone (today's unfinished candle when Live price is on). "
-        "`bear_above_%` = % from close up to the nearest red iFVG (blank = none above). "
-        "Sweep = last Low < prior 5-bar swing low and Close > that swing. "
-        "Sweep filter also requires Close inside the green iFVG. "
-        "`rsi_dist_30` = RSI(14) − 30 (negative = below 30). "
-        "`eps_surprise` = last reported Yahoo EPS vs consensus (Flow B rule: > 0 to pass). "
-        "`mktcap_bn` = Yahoo market cap ($B). "
-        "`adv_m` = 20-session average Close×Volume ($M). Missing liquidity fields fail the filter when it is on. "
-        "Midline is not a filter."
-    )
-show = view.copy()
-show.insert(0, "tag", show["ticker"].map(lambda t: TAG_SYM[_tag_of(t)]))
-show["sp500"] = show["sp500"].map({True: "Y", False: ""})
-show["ndx100"] = show["ndx100"].map({True: "Y", False: ""})
-show["inside_close"] = show["inside_close"].map({True: "Y", False: ""})
-show["wick_only"] = show["wick_only"].map({True: "Y", False: ""})
-if show_lux and "lux_signal" in show.columns:
-    show["lux_signal"] = show["lux_signal"].map({True: "Y", False: ""})
-elif "lux_signal" in show.columns:
-    show = show.drop(columns=["lux_signal"])
-if "sweep" in show.columns:
-    show["sweep"] = show["sweep"].map({True: "Y", False: ""})
-if "sweep_in_zone" in show.columns:
-    show["sweep_in_zone"] = show["sweep_in_zone"].map({True: "Y", False: ""})
-if "eps_beat" in show.columns:
-    show["eps_beat"] = show["eps_beat"].map({True: "Y", False: ""})
-if "eps_miss" in show.columns:
-    show["eps_miss"] = show["eps_miss"].map({True: "Y", False: ""})
-# Hide the other side's columns so the table stays readable.
-hide = ["market_cap", "adv_dollar"]
-if bear:
-    hide += ["bear_above_%", "bear_bot", "bear_top", "swing_low", "rsi_dist_30", "eps_beat"]
-else:
-    hide += ["green_below_%", "green_bot", "green_top", "swing_high", "rsi_dist_70", "eps_miss"]
-show = show.drop(columns=[c for c in hide if c in show.columns])
-edited = st.data_editor(
-    show,
-    use_container_width=True,
-    hide_index=True,
-    num_rows="fixed",
-    disabled=[c for c in show.columns if c != "tag"],
-    column_config={
-        "tag": st.column_config.SelectboxColumn(
-            "tag",
-            options=[TAG_NONE, "🟢", "🟡", "🔴"],
-            required=True,
-            width="small",
-            help="Click: none, green, yellow, or red.",
-        ),
-        "close": st.column_config.NumberColumn(format="%.2f"),
-        "ifvg_top": st.column_config.NumberColumn(format="%.2f"),
-        "ifvg_bot": st.column_config.NumberColumn(format="%.2f"),
-        "ifvg_mid": st.column_config.NumberColumn(format="%.2f"),
-        "bear_above_%": st.column_config.NumberColumn(format="%.2f"),
-        "bear_bot": st.column_config.NumberColumn(format="%.2f"),
-        "bear_top": st.column_config.NumberColumn(format="%.2f"),
-        "green_below_%": st.column_config.NumberColumn(format="%.2f"),
-        "green_bot": st.column_config.NumberColumn(format="%.2f"),
-        "green_top": st.column_config.NumberColumn(format="%.2f"),
-        "swing_low": st.column_config.NumberColumn(format="%.2f"),
-        "swing_high": st.column_config.NumberColumn(format="%.2f"),
-        "rsi": st.column_config.NumberColumn(format="%.1f"),
-        "rsi_dist_30": st.column_config.NumberColumn(format="%.1f"),
-        "rsi_dist_70": st.column_config.NumberColumn(format="%.1f"),
-        "eps_surprise": st.column_config.NumberColumn(
-            "EPS surprise",
-            format="+0.0%",
-            help="Yahoo EPS surprise on the last reported print. Missing = blank.",
-        ),
-        "mktcap_bn": st.column_config.NumberColumn(
-            "Mkt cap ($B)",
-            format="%.1f",
-            help="Yahoo market cap in billions.",
-        ),
-        "adv_m": st.column_config.NumberColumn(
-            "ADV ($M)",
-            format="%.1f",
-            help="20-session average dollar volume (Close × Volume) in millions.",
-        ),
-    },
-    key=f"hits_tag_editor_{hash(tuple(show['ticker'].astype(str)))}",
-)
-_sync_tags_from_editor(edited)
-csv_df = view.copy()
-csv_df.insert(0, "tag", csv_df["ticker"].map(lambda t: _tag_of(t)))
-st.download_button(
-    "CSV",
-    csv_df.to_csv(index=False).encode("utf-8"),
-    file_name="red_ifvg_hits.csv" if bear else "green_ifvg_hits.csv",
-    mime="text/csv",
-)
+            inside_n = (
+                0
+                if hits.empty or "inside_close" not in hits.columns
+                else int(hits.loc[hits["inside_close"], "ticker"].nunique())
+            )
+            c4.metric("Close inside zone", inside_n)
+        st.caption(
+            f"Scan time {meta['elapsed']:.1f}s  ·  After filters: {_n_tickers(view)} names"
+        )
+        uni = meta["uni"]
+        st.caption(
+            f"Constituents fetched {uni['fetched'][:10]}  ·  "
+            f"S&P {uni['n_sp500']}  ·  NDX {uni['n_ndx100']}  ·  union {uni['n_union']}  ·  "
+            f"as-of {hits['date'].iloc[0]}  ·  lookback {int(meta.get('lookback', 0))}"
+        )
+        if meta.get("live") and meta.get("live_ts"):
+            state = "session in progress" if meta.get("session_open") else "last completed session"
+            st.caption(
+                f"🟢 Live bar **{hits['date'].iloc[0]}** ({state}) fetched {meta['live_ts']}  ·  "
+                f"re-runs every {int(meta.get('refresh_min') or 0)} min while this tab stays open"
+            )
+        elif meta.get("live"):
+            st.caption(
+                "Live price is on, but the last fetch failed — this scan used the cached daily bars."
+            )
+        if require_eps and "eps_date" in hits.columns:
+            n_src = int(hits.drop_duplicates("ticker")["eps_date"].notna().sum())
+            if n_src == 0:
+                st.warning(
+                    "EPS surprise cache has no last print for these hits, so the EPS filter skips all of them. "
+                    "Same as Flow B: missing estimate = skip."
+                )
 
-st.subheader("Chart")
-c_pick, c_last = st.columns([3, 1])
-with c_pick:
-    pick = st.selectbox(
-        "Ticker",
-        sorted(view["ticker"].unique()),
-        format_func=lambda t: f"{TAG_SYM[_tag_of(t)]} {t}" if _tag_of(t) else str(t),
-    )
-with c_last:
-    show_last = st.number_input(
-        "Show last (LuxAlgo)",
-        min_value=1,
-        max_value=100,
-        value=5,
-        step=1,
-        help=(
-            "Display cap only — last N green and last N red iFVGs, same as LuxAlgo Show Last. "
-            + ("Scan still uses every active red." if bear else "Scan still uses every active green.")
-        ),
-    )
-frames = st.session_state["frames"]
-if pick in frames:
-    res = scan_ifvg(frames[pick], include_ohlc=True, **_scan_kwargs(meta, mode="bear" if bear else "bull"))
-    st.plotly_chart(
-        _chart(res, pick, show_last=int(show_last), show_signals=show_lux, bear=bear),
+    if view.empty:
+        st.warning(
+            "Hits exist, but none pass the current filters. "
+            "0% max gap = close must sit inside the zone (not off). "
+            "Uncheck EPS, lower min ADV / market cap, or raise max % gap."
+        )
+        lines = []
+        prev = None
+        for label, n in filter_steps:
+            dropped = "" if prev is None else f" (−{prev - n})"
+            lines.append(f"- {label}: **{n}**{dropped}")
+            prev = n
+        st.markdown("\n".join(lines))
+        st.stop()
+
+    st.subheader(f"{view['ticker'].nunique()} names  ·  {len(view)} zone hits")
+    if show_lux:
+        lux_names = sorted(view.loc[view["lux_signal"], "ticker"].unique().tolist()) if "lux_signal" in view else []
+        if lux_names:
+            if bear:
+                st.success("LuxAlgo bearish signal (close back below the red iFVG) on last bar: **" + ", ".join(lux_names) + "**")
+            else:
+                st.success("LuxAlgo bullish signal (close back above the green iFVG) on last bar: **" + ", ".join(lux_names) + "**")
+    if "sweep_in_zone" in view.columns:
+        sweep_names = sorted(view.loc[view["sweep_in_zone"].fillna(False), "ticker"].unique().tolist())
+        if sweep_names:
+            zone = "red iFVG" if bear else "green iFVG"
+            st.success(f"Sweep + close inside {zone} on last bar: **" + ", ".join(sweep_names) + "**")
+    if bear:
+        st.caption(
+            "Red iFVG = inverted **bullish** FVG that has not been body-traded through the top. "
+            "Touch = as-of bar overlaps the zone (today's unfinished candle when Live price is on). "
+            "`green_below_%` = % from close down to the nearest green iFVG (blank = none below). "
+            "Sweep = last High > prior 5-bar swing high and Close < that swing. "
+            "Sweep filter also requires Close inside the red iFVG. "
+            "`rsi_dist_70` = RSI(14) − 70 (positive = above 70). "
+            "`eps_surprise` = last reported Yahoo EPS vs consensus (bear rule: < 0 to pass). "
+            "`mktcap_bn` = Yahoo market cap ($B). "
+            "`adv_m` = 20-session average Close×Volume ($M). Missing liquidity fields fail the filter when it is on. "
+            "Midline is not a filter."
+        )
+    else:
+        st.caption(
+            "Green iFVG = inverted **bearish** FVG that has not been body-traded through the bottom. "
+            "Touch = as-of bar overlaps the zone (today's unfinished candle when Live price is on). "
+            "`bear_above_%` = % from close up to the nearest red iFVG (blank = none above). "
+            "Sweep = last Low < prior 5-bar swing low and Close > that swing. "
+            "Sweep filter also requires Close inside the green iFVG. "
+            "`rsi_dist_30` = RSI(14) − 30 (negative = below 30). "
+            "`eps_surprise` = last reported Yahoo EPS vs consensus (Flow B rule: > 0 to pass). "
+            "`mktcap_bn` = Yahoo market cap ($B). "
+            "`adv_m` = 20-session average Close×Volume ($M). Missing liquidity fields fail the filter when it is on. "
+            "Midline is not a filter."
+        )
+    show = view.copy()
+    show.insert(0, "tag", show["ticker"].map(lambda t: TAG_SYM[_tag_of(t)]))
+    show["sp500"] = show["sp500"].map({True: "Y", False: ""})
+    show["ndx100"] = show["ndx100"].map({True: "Y", False: ""})
+    show["inside_close"] = show["inside_close"].map({True: "Y", False: ""})
+    show["wick_only"] = show["wick_only"].map({True: "Y", False: ""})
+    if show_lux and "lux_signal" in show.columns:
+        show["lux_signal"] = show["lux_signal"].map({True: "Y", False: ""})
+    elif "lux_signal" in show.columns:
+        show = show.drop(columns=["lux_signal"])
+    if "sweep" in show.columns:
+        show["sweep"] = show["sweep"].map({True: "Y", False: ""})
+    if "sweep_in_zone" in show.columns:
+        show["sweep_in_zone"] = show["sweep_in_zone"].map({True: "Y", False: ""})
+    if "eps_beat" in show.columns:
+        show["eps_beat"] = show["eps_beat"].map({True: "Y", False: ""})
+    if "eps_miss" in show.columns:
+        show["eps_miss"] = show["eps_miss"].map({True: "Y", False: ""})
+    # Hide the other side's columns so the table stays readable.
+    hide = ["market_cap", "adv_dollar"]
+    if bear:
+        hide += ["bear_above_%", "bear_bot", "bear_top", "swing_low", "rsi_dist_30", "eps_beat"]
+    else:
+        hide += ["green_below_%", "green_bot", "green_top", "swing_high", "rsi_dist_70", "eps_miss"]
+    show = show.drop(columns=[c for c in hide if c in show.columns])
+    edited = st.data_editor(
+        show,
         use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        disabled=[c for c in show.columns if c != "tag"],
+        column_config={
+            "tag": st.column_config.SelectboxColumn(
+                "tag",
+                options=[TAG_NONE, "🟢", "🟡", "🔴"],
+                required=True,
+                width="small",
+                help="Click: none, green, yellow, or red.",
+            ),
+            "close": st.column_config.NumberColumn(format="%.2f"),
+            "ifvg_top": st.column_config.NumberColumn(format="%.2f"),
+            "ifvg_bot": st.column_config.NumberColumn(format="%.2f"),
+            "ifvg_mid": st.column_config.NumberColumn(format="%.2f"),
+            "bear_above_%": st.column_config.NumberColumn(format="%.2f"),
+            "bear_bot": st.column_config.NumberColumn(format="%.2f"),
+            "bear_top": st.column_config.NumberColumn(format="%.2f"),
+            "green_below_%": st.column_config.NumberColumn(format="%.2f"),
+            "green_bot": st.column_config.NumberColumn(format="%.2f"),
+            "green_top": st.column_config.NumberColumn(format="%.2f"),
+            "swing_low": st.column_config.NumberColumn(format="%.2f"),
+            "swing_high": st.column_config.NumberColumn(format="%.2f"),
+            "rsi": st.column_config.NumberColumn(format="%.1f"),
+            "rsi_dist_30": st.column_config.NumberColumn(format="%.1f"),
+            "rsi_dist_70": st.column_config.NumberColumn(format="%.1f"),
+            "eps_surprise": st.column_config.NumberColumn(
+                "EPS surprise",
+                format="+0.0%",
+                help="Yahoo EPS surprise on the last reported print. Missing = blank.",
+            ),
+            "mktcap_bn": st.column_config.NumberColumn(
+                "Mkt cap ($B)",
+                format="%.1f",
+                help="Yahoo market cap in billions.",
+            ),
+            "adv_m": st.column_config.NumberColumn(
+                "ADV ($M)",
+                format="%.1f",
+                help="20-session average dollar volume (Close × Volume) in millions.",
+            ),
+        },
+        key=f"hits_tag_editor_{hash(tuple(show['ticker'].astype(str)))}",
     )
-    swing_note = (
-        "Pink dotted line is the prior 5-bar swing high used by the bear sweep filter. "
-        if bear
-        else "Gold dotted line is the prior 5-bar swing low used by the sweep filter. "
+    _sync_tags_from_editor(edited)
+    csv_df = view.copy()
+    csv_df.insert(0, "tag", csv_df["ticker"].map(lambda t: _tag_of(t)))
+    st.download_button(
+        "CSV",
+        csv_df.to_csv(index=False).encode("utf-8"),
+        file_name="red_ifvg_hits.csv" if bear else "green_ifvg_hits.csv",
+        mime="text/csv",
     )
-    scan_note = (
-        "Scan table is unchanged (all active reds, proximity filter)."
-        if bear
-        else "Scan table is unchanged (all active greens, proximity filter)."
-    )
-    st.caption(
-        "Two-tone boxes: original FVG color from **formed → inverted**, "
-        "flipped color from **inverted → now**. Both green and red iFVGs shown. "
-        + ("▲/▼ are LuxAlgo retest signals. " if show_lux else "")
-        + swing_note
-        + scan_note
-    )
-    shown_g = _last_n(res.get("green_zones", []), int(show_last))
-    shown_r = _last_n(res.get("red_zones", []), int(show_last))
-    zdf = pd.DataFrame(shown_g + shown_r)
-    if not zdf.empty:
-        drop = [c for c in ("left_i", "inv_i", "signals") if c in zdf.columns]
-        st.dataframe(zdf.drop(columns=drop), hide_index=True, use_container_width=True)
+
+    st.subheader("Chart")
+    c_pick, c_last = st.columns([3, 1])
+    with c_pick:
+        pick = st.selectbox(
+            "Ticker",
+            sorted(view["ticker"].unique()),
+            format_func=lambda t: f"{TAG_SYM[_tag_of(t)]} {t}" if _tag_of(t) else str(t),
+        )
+    with c_last:
+        show_last = st.number_input(
+            "Show last (LuxAlgo)",
+            min_value=1,
+            max_value=100,
+            value=5,
+            step=1,
+            help=(
+                "Display cap only — last N green and last N red iFVGs, same as LuxAlgo Show Last. "
+                + ("Scan still uses every active red." if bear else "Scan still uses every active green.")
+            ),
+        )
+    frames = st.session_state["frames"]
+    if pick in frames:
+        res = scan_ifvg(frames[pick], include_ohlc=True, **_scan_kwargs(meta, mode="bear" if bear else "bull"))
+        st.plotly_chart(
+            _chart(res, pick, show_last=int(show_last), show_signals=show_lux, bear=bear),
+            use_container_width=True,
+        )
+        swing_note = (
+            "Pink dotted line is the prior 5-bar swing high used by the bear sweep filter. "
+            if bear
+            else "Gold dotted line is the prior 5-bar swing low used by the sweep filter. "
+        )
+        scan_note = (
+            "Scan table is unchanged (all active reds, proximity filter)."
+            if bear
+            else "Scan table is unchanged (all active greens, proximity filter)."
+        )
+        st.caption(
+            "Two-tone boxes: original FVG color from **formed → inverted**, "
+            "flipped color from **inverted → now**. Both green and red iFVGs shown. "
+            + ("▲/▼ are LuxAlgo retest signals. " if show_lux else "")
+            + swing_note
+            + scan_note
+        )
+        shown_g = _last_n(res.get("green_zones", []), int(show_last))
+        shown_r = _last_n(res.get("red_zones", []), int(show_last))
+        zdf = pd.DataFrame(shown_g + shown_r)
+        if not zdf.empty:
+            drop = [c for c in ("left_i", "inv_i", "signals") if c in zdf.columns]
+            st.dataframe(zdf.drop(columns=drop), hide_index=True, use_container_width=True)
