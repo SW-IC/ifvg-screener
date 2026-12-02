@@ -36,7 +36,7 @@ st.set_page_config(page_title="iFVG screener", layout="wide")
 st.markdown(
     """
     <style>
-      .block-container {padding-top: 1.2rem; max-width: 1400px;}
+      .block-container {padding-top: 4rem; max-width: 1400px;}
       h1 {font-size: 1.6rem !important; letter-spacing: -0.02em;}
     </style>
     """,
